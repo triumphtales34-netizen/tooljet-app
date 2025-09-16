@@ -11,25 +11,55 @@ import * as fs from 'fs';
 
 export const buildReflectionClient = async (sourceOptions: SourceOptions, serviceName: string): Promise<GrpcClient> => {
   try {
-    const credentials = buildChannelCredentials(sourceOptions);
-    const cleanUrl = sanitizeGrpcServerUrl(sourceOptions.url, sourceOptions.ssl_enabled);
-    const serviceHelperOptions: ServiceHelperOptionsType = {
-      host: cleanUrl,
-      servicePath: serviceName,
-      credentials,
-      proto_symbol: serviceName,
-      protoLoaderOptions: {
-        keepCase: true,
-        longs: String,
-        enums: String,
-        defaults: true,
-        oneofs: true
-      }
+    const reflectionClient = await createReflectionClient(sourceOptions);
+    const callOptions = buildCallOptionsForStreaming(sourceOptions);
+
+    // list all available services to verify the service exists
+    const serviceNames: string[] = await reflectionClient.listServices('*', callOptions);
+
+    if (!serviceNames || serviceNames.length === 0) {
+      throw new GrpcOperationError('No services found via reflection');
     }
 
-    const client = await serviceHelper(serviceHelperOptions) as GrpcClient;
+    if (!serviceNames.includes(serviceName)) {
+      throw new GrpcOperationError(`Service ${serviceName} not found. Available services: ${serviceNames.join(', ')}`);
+    }
 
-    return client;
+    const methods: ListMethodsType[] = await reflectionClient.listMethods(serviceName, callOptions);
+
+    if (!methods || methods.length === 0) {
+      throw new GrpcOperationError(`Service ${serviceName} has no methods`);
+    }
+
+    const descriptor = await reflectionClient.getDescriptorBySymbol(serviceName, callOptions);
+
+    if (!descriptor) {
+      throw new GrpcOperationError(`Service descriptor not found for ${serviceName}`);
+    }
+
+    const packageObject = descriptor.getPackageObject({
+      keepCase: true,
+      enums: String,
+      longs: String,
+      defaults: true,
+      oneofs: true
+    });
+
+    const service = findServiceInPackage(packageObject, serviceName);
+    if (!service) {
+      throw new GrpcOperationError(`Service ${serviceName} not found in proto descriptor`);
+    }
+
+    if (typeof service !== 'function') {
+      throw new GrpcOperationError(`Service ${serviceName} is not a valid constructor function`);
+    }
+
+    const credentials = buildChannelCredentials(sourceOptions);
+    const cleanUrl = sanitizeGrpcServerUrl(sourceOptions.url, sourceOptions.ssl_enabled);
+    const ServiceConstructor = service as new (url: string, credentials: any) => GrpcClient;
+    const grpcClient = new ServiceConstructor(cleanUrl, credentials);
+
+    return grpcClient;
   } catch (error: unknown) {
     const err = toError(error);
     throw new GrpcOperationError(`Failed to create reflection client for service ${serviceName}: ${err.message}`, error);
