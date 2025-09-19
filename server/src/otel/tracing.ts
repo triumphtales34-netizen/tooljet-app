@@ -1,5 +1,23 @@
 import { CompositePropagator, W3CTraceContextPropagator, W3CBaggagePropagator } from '@opentelemetry/core';
-import { trace, context, Span, DiagConsoleLogger, DiagLogLevel, diag } from '@opentelemetry/api';
+import { trackApiCall } from './business-metrics';
+import { trace, context, Span, DiagConsoleLogger, DiagLogLevel, diag, metrics } from '@opentelemetry/api';
+
+// Import application-level tracing utilities
+import {
+  traceAppLifecycleOperation,
+  traceQueryExecution,
+  traceDataSourceConnection,
+  traceUserJourney,
+  addUserActivityEvent,
+  createCorrelationContext,
+  linkOperation,
+  recordBusinessError,
+  recordErrorRecovery,
+  getCurrentTraceContext,
+  createChildSpan,
+  ApplicationContext,
+  BusinessOperationContext
+} from './application-tracing';
 import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-node';
 import { NodeSDK } from '@opentelemetry/sdk-node';
 import * as process from 'process';
@@ -17,10 +35,18 @@ import {
   ATTR_SERVICE_NAME,
   ATTR_SERVICE_VERSION,
   SEMRESATTRS_DEPLOYMENT_ENVIRONMENT,
+  SEMATTRS_DB_STATEMENT,
+  SEMATTRS_DB_OPERATION,
+  SEMATTRS_DB_NAME,
+  SEMATTRS_DB_SQL_TABLE,
 } from '@opentelemetry/semantic-conventions';
 
 const OTEL_EXPORTER_OTLP_TRACES = process.env.OTEL_EXPORTER_OTLP_TRACES || 'http://localhost:4318/v1/traces';
 const OTEL_EXPORTER_OTLP_METRICS = process.env.OTEL_EXPORTER_OTLP_METRICS || 'http://localhost:4318/v1/metrics';
+
+// Database monitoring configuration
+const DB_SLOW_QUERY_THRESHOLD = parseInt(process.env.DB_SLOW_QUERY_THRESHOLD || '1000'); // ms
+const DB_ENABLE_QUERY_ANALYSIS = process.env.DB_ENABLE_QUERY_ANALYSIS !== 'false';
 
 // Set this up to see debug logs
 if (process.env.OTEL_LOG_LEVEL === 'debug') {
@@ -62,12 +88,64 @@ const sanitizeObject = (obj: any) => {
   return sanitized;
 };
 
+// Database query analysis utilities
+const extractTableNames = (query: string): string[] => {
+  const normalizedQuery = query.toLowerCase().replace(/\s+/g, ' ').trim();
+  const tables: Set<string> = new Set();
+  
+  // Match common SQL patterns
+  const patterns = [
+    /from\s+([a-zA-Z_][a-zA-Z0-9_]*)/g,
+    /join\s+([a-zA-Z_][a-zA-Z0-9_]*)/g,
+    /update\s+([a-zA-Z_][a-zA-Z0-9_]*)/g,
+    /insert\s+into\s+([a-zA-Z_][a-zA-Z0-9_]*)/g,
+    /delete\s+from\s+([a-zA-Z_][a-zA-Z0-9_]*)/g,
+  ];
+  
+  patterns.forEach(pattern => {
+    let match;
+    while ((match = pattern.exec(normalizedQuery)) !== null) {
+      if (match[1] && !match[1].includes('(')) {
+        tables.add(match[1]);
+      }
+    }
+  });
+  
+  return Array.from(tables);
+};
+
+const getQueryOperation = (query: string): string => {
+  const normalizedQuery = query.toLowerCase().trim();
+  if (normalizedQuery.startsWith('select')) return 'SELECT';
+  if (normalizedQuery.startsWith('insert')) return 'INSERT';
+  if (normalizedQuery.startsWith('update')) return 'UPDATE';
+  if (normalizedQuery.startsWith('delete')) return 'DELETE';
+  if (normalizedQuery.startsWith('create')) return 'CREATE';
+  if (normalizedQuery.startsWith('drop')) return 'DROP';
+  if (normalizedQuery.startsWith('alter')) return 'ALTER';
+  return 'OTHER';
+};
+
+const isSlowQuery = (duration: number): boolean => {
+  return duration >= DB_SLOW_QUERY_THRESHOLD;
+};
+
+// Initialize custom metrics
+let dbQueryDurationHistogram: any;
+let dbSlowQueryCounter: any;
+let dbConnectionPoolGauge: any;
+let dbQueryCounter: any;
+
+// Store request information for response processing
+const spanRequestMap = new Map<string, any>();
+
 export const sdk = new NodeSDK({
   resource: resource,
   traceExporter: traceExporter,
   spanProcessor: new BatchSpanProcessor(traceExporter),
   metricReader: new PeriodicExportingMetricReader({
     exporter: metricExporter,
+    exportIntervalMillis: 10000, // Export every 10 seconds for debugging
   }),
   textMapPropagator: new CompositePropagator({
     propagators: [new W3CTraceContextPropagator(), new W3CBaggagePropagator()],
@@ -100,10 +178,164 @@ export const sdk = new NodeSDK({
       },
     }),
     new NestInstrumentation(),
-    new PgInstrumentation({ enhancedDatabaseReporting: true }),
+    new PgInstrumentation({ 
+      enhancedDatabaseReporting: true,
+      requestHook: (span: Span, requestInfo: any) => {
+        if (DB_ENABLE_QUERY_ANALYSIS && requestInfo.query) {
+          const query = requestInfo.query;
+          const startTime = Date.now();
+          
+          // Store request info for response hook using span context
+          const spanContext = span.spanContext();
+          spanRequestMap.set(spanContext.spanId, {
+            startTime,
+            query,
+            connectionParameters: requestInfo.connectionParameters
+          });
+          
+          // Extract query operation and table names
+          const operation = getQueryOperation(query);
+          const tables = extractTableNames(query);
+          
+          // Add custom attributes
+          span.setAttribute(SEMATTRS_DB_OPERATION, operation);
+          span.setAttribute('db.query.tables', tables.join(','));
+          span.setAttribute('db.query.length', query.length);
+          span.setAttribute('db.query.start_time', startTime);
+          
+          // Sanitize and add query statement (limit length for performance)
+          const sanitizedQuery = query.length > 1000 
+            ? query.substring(0, 1000) + '...[truncated]'
+            : query;
+          span.setAttribute(SEMATTRS_DB_STATEMENT, sanitizedQuery);
+          
+          // Add connection info
+          if (requestInfo.connectionParameters) {
+            span.setAttribute('db.connection.host', requestInfo.connectionParameters.host || 'unknown');
+            span.setAttribute('db.connection.port', requestInfo.connectionParameters.port || 5432);
+            span.setAttribute('db.connection.database', requestInfo.connectionParameters.database || 'unknown');
+          }
+        }
+      },
+      responseHook: (span: Span, responseInfo: any) => {
+        if (DB_ENABLE_QUERY_ANALYSIS) {
+          const spanContext = span.spanContext();
+          const storedInfo = spanRequestMap.get(spanContext.spanId);
+          
+          if (storedInfo) {
+            const endTime = Date.now();
+            const startTime = storedInfo.startTime;
+            const duration = endTime - startTime;
+            
+            // Add response metadata
+            span.setAttribute('db.query.duration_ms', duration);
+            span.setAttribute('db.query.end_time', endTime);
+            
+            if (responseInfo.data && responseInfo.data.rowCount !== undefined) {
+              span.setAttribute('db.query.rows_affected', responseInfo.data.rowCount);
+            }
+            
+            // Mark slow queries
+            if (isSlowQuery(duration)) {
+              span.setAttribute('db.query.is_slow', true);
+              span.setAttribute('db.query.slow_threshold_ms', DB_SLOW_QUERY_THRESHOLD);
+              
+              // Record slow query metric
+              if (dbSlowQueryCounter) {
+                const operation = getQueryOperation(storedInfo.query);
+                dbSlowQueryCounter.add(1, {
+                  'db.operation.name': operation.toLowerCase(),
+                  'db.namespace': storedInfo.connectionParameters?.database || 'unknown',
+                  'db.system': 'postgresql'
+                });
+                console.log('[ToolJet Backend] Slow query detected:', {
+                  duration: duration,
+                  operation: operation.toLowerCase(),
+                  database: storedInfo.connectionParameters?.database
+                });
+              }
+            }
+            
+            // Record query duration histogram (convert ms to seconds)
+            if (dbQueryDurationHistogram) {
+              const operation = getQueryOperation(storedInfo.query);
+              const tables = extractTableNames(storedInfo.query);
+              dbQueryDurationHistogram.record(duration / 1000, { // Convert to seconds
+                'db.operation.name': operation.toLowerCase(),
+                'db.namespace': storedInfo.connectionParameters?.database || 'unknown',
+                'db.system': 'postgresql',
+                'db.sql.table': tables.length > 0 ? tables[0] : 'unknown' // Primary table
+              });
+            }
+            
+            // Record query counter
+            if (dbQueryCounter) {
+              const operation = getQueryOperation(storedInfo.query);
+              dbQueryCounter.add(1, {
+                'db.operation.name': operation.toLowerCase(),
+                'db.namespace': storedInfo.connectionParameters?.database || 'unknown',
+                'db.system': 'postgresql'
+              });
+            }
+            
+            // Clean up stored info to prevent memory leaks
+            spanRequestMap.delete(spanContext.spanId);
+          }
+        }
+      }
+    }),
     new PinoInstrumentation(),
   ],
 });
+
+// Helper function to determine activity type from route and method
+const getActivityTypeFromRoute = (route: string, method: string): string => {
+  const methodLower = method.toLowerCase();
+
+  // App-related activities
+  if (route.includes('/api/apps')) {
+    if (methodLower === 'post') return 'app_create';
+    if (methodLower === 'put') return 'app_update';
+    if (methodLower === 'delete') return 'app_delete';
+    if (route.includes('validate-private-app-access')) return 'app_access';
+    return 'app_view';
+  }
+
+  // Query-related activities
+  if (route.includes('/api/data-queries')) {
+    if (methodLower === 'post') return 'query_execute';
+    if (methodLower === 'put') return 'query_update';
+    return 'query_view';
+  }
+
+  // Data source activities
+  if (route.includes('/api/data-sources')) {
+    return 'datasource_access';
+  }
+
+  // Authentication activities
+  if (route.includes('/api/authorize') || route.includes('/api/session')) {
+    return 'authentication';
+  }
+
+  // Organization management
+  if (route.includes('/api/organization')) {
+    return 'organization_management';
+  }
+
+  // License and limits
+  if (route.includes('/api/license')) {
+    return 'license_check';
+  }
+
+  // AI features
+  if (route.includes('/api/ai')) {
+    return 'ai_feature_usage';
+  }
+
+  // Default for other activities
+  return 'general_api_usage';
+};
 
 // Custom Express middleware for tracing and metrics
 export const otelMiddleware = (req: any, res: any, next: () => void, ...args: any[]) => {
@@ -112,6 +344,8 @@ export const otelMiddleware = (req: any, res: any, next: () => void, ...args: an
   const method = req.method || 'UNKNOWN_METHOD';
 
   if (span && route.startsWith('/api/') && route !== '/api/health') {
+    const startTime = Date.now();
+    
     span.updateName(`${method} ${route}`);
     span.setAttribute('http.route', route);
     span.setAttribute('http.method', method);
@@ -119,8 +353,38 @@ export const otelMiddleware = (req: any, res: any, next: () => void, ...args: an
     const originalJson = res.json;
     res.json = function (body: any) {
       const statusCode = res.statusCode;
+      const duration = (Date.now() - startTime) / 1000; // Convert to seconds
 
       span.setAttribute('http.status_code', statusCode);
+      
+      // Extract organization ID from request context
+      const organizationId = req.user?.organizationId ||
+                            req.headers?.['tj-workspace-id'] ||
+                            req.session?.current_organization_id ||
+                            undefined;
+
+      // Track API call business metrics
+      trackApiCall(route, method, statusCode, duration, organizationId);
+
+      // Track user activity for authenticated requests
+      if (req.user?.id && organizationId) {
+        const { trackUserActivity, updateUserActivity } = require('../otel/business-metrics');
+        const activityType = getActivityTypeFromRoute(route, method);
+
+        // Track specific activity
+        trackUserActivity({
+          userId: req.user.id,
+          organizationId: organizationId
+        }, activityType, {
+          endpoint: route,
+          method: method.toUpperCase(),
+          status_code: statusCode.toString()
+        });
+
+        // Update user's last activity time
+        updateUserActivity(req.user.id, organizationId, activityType);
+      }
+      
       // eslint-disable-next-line prefer-rest-params
       return originalJson.apply(this, arguments);
     };
@@ -144,11 +408,67 @@ process.on('SIGTERM', () => {
 export const startOpenTelemetry = async (): Promise<void> => {
   try {
     await sdk.start();
-    console.log('OpenTelemetry instrumentation initializated');
+    
+    // Initialize custom database metrics
+    const meter = metrics.getMeter('tooljet-database', '1.0.0');
+    
+    // Use standard OpenTelemetry database metric names
+    dbQueryDurationHistogram = meter.createHistogram('db.client.operation.duration', {
+      description: 'Duration of database client operations',
+      unit: 's', // OpenTelemetry standard uses seconds
+    });
+    
+    dbSlowQueryCounter = meter.createCounter('db.client.operation.slow_total', {
+      description: 'Total number of slow database operations',
+    });
+    
+    dbQueryCounter = meter.createCounter('db.client.operation.count', {
+      description: 'Total number of database operations',
+    });
+    
+    dbConnectionPoolGauge = meter.createObservableGauge('db_connection_pool_usage', {
+      description: 'Database connection pool usage statistics',
+    });
+    
+    // Initialize database monitoring metrics
+    const { databaseMonitoring } = await import('./database-monitoring');
+    databaseMonitoring.initializeMetrics(meter);
+    
+    // Initialize service layer metrics
+    const { initializeServiceMetrics } = await import('./service-instrumentation');
+    initializeServiceMetrics();
+    
+    // Initialize business metrics
+    const { initializeBusinessMetrics, setupResourceMetricCallbacks } = await import('./business-metrics');
+    initializeBusinessMetrics();
+    setupResourceMetricCallbacks();
+
+    // Initialize comprehensive API monitoring
+    const { initializeComprehensiveApiMonitoring } = await import('./comprehensive-api-middleware');
+    await initializeComprehensiveApiMonitoring();
+
+    console.log('[ToolJet Backend] OpenTelemetry instrumentation initialized with enhanced database, service, business, and comprehensive API monitoring');
   } catch (error) {
     console.error('Error initializing OpenTelemetry instrumentation', error);
     throw error;
   }
+};
+
+// Export application-level tracing functions for use throughout the application
+export {
+  traceAppLifecycleOperation,
+  traceQueryExecution,
+  traceDataSourceConnection,
+  traceUserJourney,
+  addUserActivityEvent,
+  createCorrelationContext,
+  linkOperation,
+  recordBusinessError,
+  recordErrorRecovery,
+  getCurrentTraceContext,
+  createChildSpan,
+  ApplicationContext,
+  BusinessOperationContext
 };
 
 export default sdk;
